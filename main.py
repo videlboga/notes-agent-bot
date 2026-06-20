@@ -25,7 +25,7 @@ async def main():
     config = load_config()
     setup_logging(config.log_level)
 
-    if not config.bot_token:
+    if not config.telegram_bot_token:
         logging.error("TELEGRAM_BOT_TOKEN is not set. Bot cannot start.")
         sys.exit(1)
 
@@ -33,7 +33,7 @@ async def main():
 
     client = AgentClient(base_url=config.core_api_base, default_model=config.default_model)
 
-    bot = Bot(token=config.bot_token)
+    bot = Bot(token=config.telegram_bot_token)
     storage = MemoryStorage()
     dp = Dispatcher(storage=storage)
 

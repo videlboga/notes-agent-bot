@@ -11,6 +11,7 @@ from aiogram.types import Message
 
 from agent_client import AgentClient
 from config import Config
+from persistence import create_note
 
 logger = logging.getLogger(__name__)
 router = Router()
@@ -19,6 +20,11 @@ router = Router()
 URL_RE = re.compile(r"https?://[^\s\]\)<>]+", re.IGNORECASE)
 
 _TEXT_FILE_EXTENSIONS = {".txt", ".md", ".markdown", ".py", ".json", ".yaml", ".yml", ".csv", ".log", ".sql"}
+
+_QUESTION_RE = re.compile(
+    r"(что|как|где|когда|кто|почему|зачем|сколько|найди|покажи|расскажи|помни|есть ли|было ли|напомни|выведи|список).*",
+    re.IGNORECASE,
+)
 
 
 def _user_name(user: types.User) -> tuple[str | None, str | None, str | None]:
@@ -33,16 +39,23 @@ def _format_response(resp: dict) -> str:
     return text or "Я получил сообщение, но ответ пуст."
 
 
+def _looks_like_question(text: str) -> bool:
+    """Heuristic to decide whether to route the message to chat (RAG) or ingest (save)."""
+    if text.startswith("/"):
+        return False
+    return bool(_QUESTION_RE.search(text)) or "?" in text
+
+
 @router.message(lambda msg: msg.text and msg.text.startswith("/"))
 async def cmd_handler(message: Message, config: Config, client: AgentClient):
     if message.text == "/start":
         await message.answer(
-            "Привет! Я агент-бот для заметок на базе cyberkitty119.\n\n"
+            "Привет! Я агент-бот для заметок на базе cyberkitty119.\\n\\n"
             "Просто напиши мне текст, ссылку или пришли файл — я сохраню это в твои заметки "
-            "и смогу отвечать на вопросы по ним.\n\n"
-            "Примеры:\n"
-            "• «Запиши: встреча в 15:00»\n"
-            "• «Найди заметки про бюджет»\n"
+            "и смогу отвечать на вопросы по ним.\\n\\n"
+            "Примеры:\\n"
+            "• «Запиши: встреча в 15:00»\\n"
+            "• «Найди заметки про бюджет»\\n"
             "• «Что я сохранил про Ивана?»"
         )
         return
@@ -56,9 +69,32 @@ async def text_handler(message: Message, config: Config, client: AgentClient):
     text = message.text or ""
     logger.info("text from telegram_id=%s len=%s", message.from_user.id, len(text))
 
-    resp = await client.chat(
+    if _looks_like_question(text):
+        resp = await client.chat(
+            telegram_id=message.from_user.id,
+            text=text,
+            username=username,
+            first_name=first_name,
+            last_name=last_name,
+        )
+        await message.answer(_format_response(resp))
+        return
+
+    # Persist as a new note and confirm via the agent.
+    note = create_note(
         telegram_id=message.from_user.id,
         text=text,
+        source="notes_agent_bot",
+        username=username,
+        first_name=first_name,
+        last_name=last_name,
+    )
+
+    # Let the agent generate a friendly confirmation/summary.
+    confirm_text = f"Заметка #{note.id} сохранена. Текст:\\n{text[:500]}{'…' if len(text) > 500 else ''}"
+    resp = await client.chat(
+        telegram_id=message.from_user.id,
+        text=confirm_text,
         username=username,
         first_name=first_name,
         last_name=last_name,
@@ -68,8 +104,8 @@ async def text_handler(message: Message, config: Config, client: AgentClient):
 
 @router.message(lambda msg: bool(msg.caption) and not bool(msg.text))
 async def caption_handler(message: Message, config: Config, client: AgentClient):
-    """Media with caption: forward caption as a note with context."""
-    await text_handler(message, config, client)
+    """Media with caption: treat the caption as a note with file context."""
+    await file_handler(message, config, client)
 
 
 @router.message(lambda msg: bool(msg.document) or bool(msg.photo) or bool(msg.video) or bool(msg.audio) or bool(msg.voice))
@@ -105,37 +141,44 @@ async def file_handler(message: Message, config: Config, client: AgentClient):
             except Exception as e:
                 logger.warning("cannot read text file %s: %s", file_name, e)
 
-        file_description = f"Получен файл: {file_name or 'без имени'}"
-        if mime_type:
-            file_description += f" (тип: {mime_type})"
+        parts = []
         if caption:
-            file_description += f"\nПодпись: {caption}"
+            parts.append(f"Подпись: {caption}")
+        parts.append(f"Файл: {file_name or 'без имени'} (тип: {mime_type or 'неизвестно'})")
         if content_text:
-            file_description += f"\n\nСодержимое файла:\n{content_text}"
+            parts.append(f"Содержимое файла:\\n{content_text}")
 
-        # Try ingest endpoint first for structured ingestion; fallback to chat
-        ingest_payload = {
-            "kind": "file",
-            "filename": file_name,
+        full_text = "\\n\\n".join(parts)
+
+        meta = {
+            "file_name": file_name,
             "mime_type": mime_type,
+            "file_size": file_obj.file_size,
             "caption": caption,
-            "text": content_text,
         }
-        resp = await client.ingest(
-            telegram_id=user.id,
-            payload=ingest_payload,
-        )
-        # If ingest returns empty/error-looking text, fall back to plain chat note
-        if not resp.get("text") or "Ошибка" in resp.get("text", ""):
-            resp = await client.chat(
-                telegram_id=user.id,
-                text=file_description,
-                username=username,
-                first_name=first_name,
-                last_name=last_name,
-            )
 
-    await message.answer(_format_response(resp))
+        note = create_note(
+            telegram_id=user.id,
+            text=full_text,
+            source="notes_agent_bot",
+            meta=meta,
+            username=username,
+            first_name=first_name,
+            last_name=last_name,
+        )
+
+        confirm_text = f"Заметка #{note.id} сохранена из файла {file_name or 'без имени'}."
+        if caption:
+            confirm_text += f"\\nПодпись: {caption}"
+
+        resp = await client.chat(
+            telegram_id=user.id,
+            text=confirm_text,
+            username=username,
+            first_name=first_name,
+            last_name=last_name,
+        )
+        await message.answer(_format_response(resp))
 
 
 def _extract_file_info(message: Message) -> tuple[types.File | None, str | None, str | None, str | None]:
