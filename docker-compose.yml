@@ -1,0 +1,18 @@
+services:
+  notes-agent-bot:
+    build: .
+    container_name: notes-agent-bot
+    restart: unless-stopped
+    env_file:
+      - .env
+    networks:
+      - cyberkitty119_bot-v2-net
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  cyberkitty119_bot-v2-net:
+    external: true
