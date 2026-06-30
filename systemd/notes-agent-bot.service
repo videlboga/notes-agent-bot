@@ -1,0 +1,16 @@
+[Unit]
+Description=Notes Agent Telegram Bot
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/notes_agent_bot
+Environment=PYTHONPATH=/opt/notes_agent_bot
+EnvironmentFile=/opt/notes_agent_bot/.env
+ExecStart=/opt/notes_agent_bot/.venv/bin/python -m main
+Restart=on-failure
+RestartSec=5
+User=root
+
+[Install]
+WantedBy=multi-user.target
