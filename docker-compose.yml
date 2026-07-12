@@ -5,6 +5,8 @@ services:
     restart: unless-stopped
     env_file:
       - .env
+    volumes:
+      - /root/cyberkitty119/media:/app/media
     networks:
       - cyberkitty119_bot-v2-net
     logging:
