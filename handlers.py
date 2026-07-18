@@ -33,6 +33,9 @@ _POLL_INTERVAL = 2.5  # seconds
 _POLL_TIMEOUT = 600  # 10 minutes upper bound for a single transcription
 _PROGRESS_THROTTLE = 0.08  # only notify when progress advances by >= this fraction
 
+# Background task tracking: holds strong references so tasks aren't GC'd mid-flight.
+_BACKGROUND_JOBS: set[asyncio.Task] = set()
+
 
 def _user_name(user: types.User) -> tuple[str | None, str | None, str | None]:
     return user.username, user.first_name, user.last_name
@@ -215,9 +218,8 @@ async def _binary_file_handler(message, config, client, file_obj, file_name, mim
 async def _voice_handler(message, config, client, file_obj, file_name, caption=None):
     """Download audio/video into the shared /app/media volume and submit to the ASR queue.
 
-    Polls GET /ingest/job/{job_id} until completed/failed, reporting progress to the user.
-    Note: the ASR worker's deliver stage sends the final transcript message via the
-    cyberkitty119 bot token; we still send a local confirmation with the transcript.
+    Returns immediately with an "accepted" message; background polling delivers the
+    final transcript via a separate message when the job completes.
     """
     user = message.from_user
 
@@ -256,9 +258,6 @@ async def _voice_handler(message, config, client, file_obj, file_name, caption=N
         except Exception:
             logger.debug("caption ingest failed (non-fatal)", exc_info=True)
 
-    status_msg = await message.answer("🎙 Распознаю голос…")
-    last_progress = -1.0
-
     submit = await client.ingest_media(
         telegram_id=user.id,
         file_id=file_obj.file_id,
@@ -268,66 +267,78 @@ async def _voice_handler(message, config, client, file_obj, file_name, caption=N
 
     if not submit.get("success", False):
         err = submit.get("error", "неизвестная ошибка")
-        await status_msg.edit_text(f"Не удалось поставить в очередь ASR: {err}")
+        await message.answer(f"Не удалось поставить в очередь ASR: {err}")
         return
 
     job_id = submit.get("job_id")
     if not job_id:
-        await status_msg.edit_text("core_api не вернул job_id.")
+        await message.answer("core_api не вернул job_id.")
         return
 
     logger.info("ASR job_id=%s queued for telegram_id=%s", job_id, user.id)
 
-    elapsed = 0.0
-    final = None
-    while elapsed < _POLL_TIMEOUT:
-        await asyncio.sleep(_POLL_INTERVAL)
-        elapsed += _POLL_INTERVAL
+    # Reply immediately with an "accepted" message, then poll in background.
+    await message.answer("🎙 Принял, обрабатываю в фоне")
 
-        status = await client.get_job_status(job_id)
-        job_status = status.get("status", "processing")
-        progress = float(status.get("progress", 0.0) or 0.0)
+    # Fire-and-forget background polling task
+    task = asyncio.create_task(
+        _poll_asr_job(
+            client=client,
+            job_id=job_id,
+            chat_id=user.id,
+            bot=message.bot,
+            logger=logger,
+        )
+    )
+    _BACKGROUND_JOBS.add(task)
+    task.add_done_callback(_BACKGROUND_JOBS.discard)
 
-        # Throttled progress update
-        if job_status == "processing" and progress - last_progress >= _PROGRESS_THROTTLE:
-            last_progress = progress
-            stage_label = status.get("stage_label") or status.get("stage") or "обработка"
-            pct = int(progress * 100)
-            try:
-                await status_msg.edit_text(f"🎙 {stage_label}: {pct}%")
-            except Exception:
-                pass  # rate-limited edit; ignore
 
-        if job_status == "completed":
-            final = status
-            break
-        if job_status == "failed":
-            final = status
-            break
+async def _poll_asr_job(client, job_id: int, chat_id: int, bot, logger):
+    """Background task: poll ASR job status and deliver result to the user."""
+    try:
+        elapsed = 0.0
+        final = None
+        while elapsed < _POLL_TIMEOUT:
+            await asyncio.sleep(_POLL_INTERVAL)
+            elapsed += _POLL_INTERVAL
 
-    if final is None:
-        await status_msg.edit_text("⏱ Превышено время ожидания транскрипции. Попробуй ещё раз.")
-        return
+            status = await client.get_job_status(job_id)
+            job_status = status.get("status", "processing")
 
-    if final.get("status") == "completed":
-        transcript = (final.get("result_transcript") or "").strip()
-        note_id = final.get("note_id")
-        if transcript:
-            text = f"✅ Распознал:\n\n{transcript}"
-            if note_id:
-                text += f"\n\n📌 Заметка #{note_id}"
+            if job_status == "completed":
+                final = status
+                break
+            if job_status == "failed":
+                final = status
+                break
+
+        if final is None:
+            await bot.send_message(
+                chat_id,
+                "⏱ Превышено время ожидания транскрипции. Попробуй ещё раз.",
+            )
+            return
+
+        if final.get("status") == "completed":
+            transcript = (final.get("result_transcript") or "").strip()
+            note_id = final.get("note_id")
+            if transcript:
+                text = f"✅ Распознал:\n\n{transcript}"
+                if note_id:
+                    text += f"\n\n📌 Заметка #{note_id}"
+            else:
+                text = "✅ Сохранено" + (f" (заметка #{note_id})" if note_id else "")
+            await bot.send_message(chat_id, text)
         else:
-            text = "✅ Сохранено" + (f" (заметка #{note_id})" if note_id else "")
+            err = final.get("error", "неизвестная ошибка")
+            await bot.send_message(chat_id, f"❌ Не удалось распознать: {err}")
+    except Exception:
+        logger.exception("Background ASR polling failed for job_id=%s", job_id)
         try:
-            await status_msg.edit_text(text)
+            await bot.send_message(chat_id, "❌ Ошибка при обработке голосового сообщения.")
         except Exception:
-            await message.answer(text)
-    else:
-        err = final.get("error", "неизвестная ошибка")
-        try:
-            await status_msg.edit_text(f"❌ Не удалось распознать: {err}")
-        except Exception:
-            await message.answer(f"❌ Не удалось распознать: {err}")
+            pass
 
 
 def _extract_media_info(message: Message) -> tuple[types.File | None, str | None, str | None, str | None]:

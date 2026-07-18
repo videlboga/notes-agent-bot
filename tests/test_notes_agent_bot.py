@@ -257,18 +257,15 @@ async def test_binary_document_routes_to_ingest_metadata_only():
 
 
 # ---------------------------------------------------------------------------
-# handlers: ASR polling loop
+# handlers: ASR background polling (fire-and-forget)
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
-async def test_voice_polling_completes_and_reports_transcript(monkeypatch):
-    """End-to-end voice handler: download -> submit -> poll until completed -> edit message."""
-    # Speed up polling
+async def test_voice_handler_returns_immediately_with_accepted(monkeypatch):
+    """The handler should reply 'accepted' and NOT block waiting for the job."""
     monkeypatch.setattr(handlers, "_POLL_INTERVAL", 0.01)
     monkeypatch.setattr(handlers, "_POLL_TIMEOUT", 5.0)
-    monkeypatch.setattr(handlers, "_PROGRESS_THROTTLE", 0.0)
 
-    # Use a real temp dir as the media dir
     import tempfile
     tmp = tempfile.mkdtemp()
     monkeypatch.setattr(handlers, "_MEDIA_DIR", handlers.Path(tmp))
@@ -282,79 +279,38 @@ async def test_voice_polling_completes_and_reports_transcript(monkeypatch):
     msg.message_id = 55
     msg.caption = None
     msg.answer = AsyncMock()
-    status_msg = MagicMock()
-    status_msg.edit_text = AsyncMock()
-    msg.answer.return_value = status_msg
-
-    async def fake_download(file_obj, destination):
-        handlers.Path(str(destination)).write_bytes(b"audio")
-    msg.bot = MagicMock()
-    msg.bot.download = AsyncMock(side_effect=fake_download)
-
-    client = MagicMock()
-    client.ingest_media = AsyncMock(return_value={"success": True, "job_id": 9})
-    # Poll sequence: processing 50% -> processing 100% -> completed
-    seq = [
-        {"status": "processing", "progress": 0.5, "stage_label": "transcribe"},
-        {"status": "processing", "progress": 1.0, "stage_label": "finalize"},
-        {"status": "completed", "progress": 1.0, "result_transcript": "привет мир", "note_id": 33},
-    ]
-    client.get_job_status = AsyncMock(side_effect=seq)
-    cfg = MagicMock()
-    cfg.max_file_size_mb = 20
-
-    await handlers._voice_handler(msg, cfg, client, file_obj=file_obj, file_name="voice.ogg")
-
-    client.ingest_media.assert_awaited_once()
-    kwargs = client.ingest_media.call_args.kwargs
-    assert kwargs["telegram_id"] == 123
-    assert kwargs["file_id"] == "abcdef1234567890"
-    assert kwargs["message_id"] == 55
-    assert kwargs["audio_path"].endswith("voice.ogg")
-
-    # Final edit_text was called with transcript + note id
-    final_text = status_msg.edit_text.call_args.args[-1]
-    assert "привет мир" in final_text
-    assert "#33" in final_text
-
-
-@pytest.mark.asyncio
-async def test_voice_polling_reports_failure(monkeypatch):
-    monkeypatch.setattr(handlers, "_POLL_INTERVAL", 0.01)
-    monkeypatch.setattr(handlers, "_POLL_TIMEOUT", 5.0)
-    monkeypatch.setattr(handlers, "_PROGRESS_THROTTLE", 0.0)
-
-    import tempfile
-    tmp = tempfile.mkdtemp()
-    monkeypatch.setattr(handlers, "_MEDIA_DIR", handlers.Path(tmp))
-
-    file_obj = MagicMock()
-    file_obj.file_id = "fid1234567890"
-    file_obj.file_size = 500
-    msg = MagicMock()
-    msg.from_user = _make_user()
-    msg.message_id = 1
-    msg.caption = None
-    msg.answer = AsyncMock()
-    status_msg = MagicMock()
-    status_msg.edit_text = AsyncMock()
-    msg.answer.return_value = status_msg
     msg.bot.download = AsyncMock()
 
     client = MagicMock()
-    client.ingest_media = AsyncMock(return_value={"success": True, "job_id": 2})
-    client.get_job_status = AsyncMock(return_value={"status": "failed", "error": "no audio", "progress": 0.0})
+    client.ingest_media = AsyncMock(return_value={"success": True, "job_id": 9})
+    client.get_job_status = AsyncMock(return_value={"status": "completed", "progress": 1.0,
+                                                    "result_transcript": "test", "note_id": 1})
     cfg = MagicMock()
+    cfg.max_file_size_mb = 20
 
-    await handlers._voice_handler(msg, cfg, client, file_obj=file_obj, file_name="v.ogg")
+    # Patch create_task to capture the background coroutine
+    captured_tasks = []
 
-    final_text = status_msg.edit_text.call_args.args[-1]
-    assert "❌" in final_text
-    assert "no audio" in final_text
+    def _fake_create_task(coro, **kw):
+        captured_tasks.append(coro)
+        task = MagicMock()
+        task.add_done_callback = MagicMock()
+        return task
+
+    with patch.object(asyncio, "create_task", _fake_create_task):
+        await handlers._voice_handler(msg, cfg, client, file_obj=file_obj, file_name="voice.ogg")
+
+    # Handler replied immediately with "accepted"
+    reply_text = msg.answer.call_args.args[-1]
+    assert "Принял" in reply_text
+
+    # A background task was created
+    assert len(captured_tasks) == 1
 
 
 @pytest.mark.asyncio
-async def test_voice_submit_failure_does_not_poll(monkeypatch):
+async def test_voice_submit_failure_does_not_spawn_background(monkeypatch):
+    """Submit failure should reply inline and NOT create a background task."""
     import tempfile
     tmp = tempfile.mkdtemp()
     monkeypatch.setattr(handlers, "_MEDIA_DIR", handlers.Path(tmp))
@@ -367,21 +323,26 @@ async def test_voice_submit_failure_does_not_poll(monkeypatch):
     msg.message_id = 1
     msg.caption = None
     msg.answer = AsyncMock()
-    status_msg = MagicMock()
-    status_msg.edit_text = AsyncMock()
-    msg.answer.return_value = status_msg
     msg.bot.download = AsyncMock()
 
     client = MagicMock()
     client.ingest_media = AsyncMock(return_value={"success": False, "error": "queue full"})
-    client.get_job_status = AsyncMock()  # should not be called
     cfg = MagicMock()
 
-    await handlers._voice_handler(msg, cfg, client, file_obj=file_obj, file_name="v.ogg")
+    captured_tasks = []
 
-    client.get_job_status.assert_not_awaited()
-    final_text = status_msg.edit_text.call_args.args[-1]
-    assert "queue full" in final_text
+    async def _fake_create_task(coro, **kw):
+        captured_tasks.append(coro)
+        task = MagicMock()
+        task.add_done_callback = MagicMock()
+        return task
+
+    with patch.object(asyncio, "create_task", _fake_create_task):
+        await handlers._voice_handler(msg, cfg, client, file_obj=file_obj, file_name="v.ogg")
+
+    assert len(captured_tasks) == 0
+    reply_text = msg.answer.call_args.args[-1]
+    assert "queue full" in reply_text
 
 
 @pytest.mark.asyncio
@@ -392,7 +353,6 @@ async def test_voice_caption_is_sent_as_separate_chat(monkeypatch):
     monkeypatch.setattr(handlers, "_MEDIA_DIR", handlers.Path(tmp))
     monkeypatch.setattr(handlers, "_POLL_INTERVAL", 0.01)
     monkeypatch.setattr(handlers, "_POLL_TIMEOUT", 5.0)
-    monkeypatch.setattr(handlers, "_PROGRESS_THROTTLE", 0.0)
 
     file_obj = MagicMock()
     file_obj.file_id = "fid1234567890"
@@ -402,20 +362,114 @@ async def test_voice_caption_is_sent_as_separate_chat(monkeypatch):
     msg.message_id = 1
     msg.caption = "важная подпись"
     msg.answer = AsyncMock()
-    status_msg = MagicMock()
-    status_msg.edit_text = AsyncMock()
-    msg.answer.return_value = status_msg
     msg.bot.download = AsyncMock()
 
     client = MagicMock()
     client.chat = AsyncMock(return_value={"text": "ok", "tool_results": [], "suggestions": []})
     client.ingest_media = AsyncMock(return_value={"success": True, "job_id": 3})
-    client.get_job_status = AsyncMock(return_value={"status": "completed", "progress": 1.0,
-                                                    "result_transcript": "t", "note_id": 1})
     cfg = MagicMock()
 
-    await handlers._voice_handler(msg, cfg, client, file_obj=file_obj, file_name="v.ogg", caption="важная подпись")
+    captured_tasks = []
+
+    def _fake_create_task(coro, **kw):
+        captured_tasks.append(coro)
+        task = MagicMock()
+        task.add_done_callback = MagicMock()
+        return task
+
+    with patch.object(asyncio, "create_task", _fake_create_task):
+        await handlers._voice_handler(msg, cfg, client, file_obj=file_obj, file_name="v.ogg",
+                                      caption="важная подпись")
 
     client.chat.assert_awaited_once()
     chat_kwargs = client.chat.call_args.kwargs
     assert "важная подпись" in chat_kwargs["text"]
+
+
+@pytest.mark.asyncio
+async def test_poll_asr_job_completed_sends_transcript(monkeypatch):
+    """Background polling: completed job sends transcript + note_id via bot.send_message."""
+    monkeypatch.setattr(handlers, "_POLL_INTERVAL", 0.01)
+    monkeypatch.setattr(handlers, "_POLL_TIMEOUT", 5.0)
+
+    client = MagicMock()
+    client.get_job_status = AsyncMock(return_value={
+        "status": "completed", "progress": 1.0,
+        "result_transcript": "привет мир", "note_id": 33,
+    })
+    bot = MagicMock()
+    bot.send_message = AsyncMock()
+
+    await handlers._poll_asr_job(client, 9, 123, bot, handlers.logger)
+
+    bot.send_message.assert_awaited_once()
+    text = bot.send_message.call_args.args[-1]
+    assert "привет мир" in text
+    assert "#33" in text
+
+
+@pytest.mark.asyncio
+async def test_poll_asr_job_failed_sends_error(monkeypatch):
+    """Background polling: failed job sends error message."""
+    monkeypatch.setattr(handlers, "_POLL_INTERVAL", 0.01)
+    monkeypatch.setattr(handlers, "_POLL_TIMEOUT", 5.0)
+
+    client = MagicMock()
+    client.get_job_status = AsyncMock(return_value={
+        "status": "failed", "error": "no audio", "progress": 0.0,
+    })
+    bot = MagicMock()
+    bot.send_message = AsyncMock()
+
+    await handlers._poll_asr_job(client, 2, 123, bot, handlers.logger)
+
+    bot.send_message.assert_awaited_once()
+    text = bot.send_message.call_args.args[-1]
+    assert "❌" in text
+    assert "no audio" in text
+
+
+@pytest.mark.asyncio
+async def test_poll_asr_job_timeout_sends_timeout(monkeypatch):
+    """Background polling: timeout sends timeout message."""
+    monkeypatch.setattr(handlers, "_POLL_INTERVAL", 0.01)
+    monkeypatch.setattr(handlers, "_POLL_TIMEOUT", 0.05)  # very short timeout
+
+    client = MagicMock()
+    # Always return "processing" so we never complete
+    client.get_job_status = AsyncMock(return_value={
+        "status": "processing", "progress": 0.5,
+    })
+    bot = MagicMock()
+    bot.send_message = AsyncMock()
+
+    await handlers._poll_asr_job(client, 1, 123, bot, handlers.logger)
+
+    bot.send_message.assert_awaited_once()
+    text = bot.send_message.call_args.args[-1]
+    assert "⏱" in text or "Превышено" in text
+
+
+# ---------------------------------------------------------------------------
+# handlers: URL routing (Task 4 — no client-side heuristic)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_text_handler_passes_url_unchanged():
+    """A message containing a URL should reach /agent/chat with the URL intact."""
+    msg = MagicMock()
+    msg.text = "https://example.com/article"
+    msg.from_user = _make_user()
+    msg.answer = AsyncMock()
+
+    client = MagicMock()
+    client.chat = AsyncMock(return_value={"text": "ok", "tool_results": [], "suggestions": []})
+    cfg = MagicMock()
+
+    await handlers.text_handler(msg, cfg, client)
+
+    client.chat.assert_awaited_once()
+    payload_text = client.chat.call_args.kwargs["text"]
+    assert "https://example.com/article" in payload_text
+    # The bot does NOT strip or transform URLs
+    assert payload_text == "https://example.com/article"
